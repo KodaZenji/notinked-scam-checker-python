@@ -1,6 +1,6 @@
 # NotInked Scam Checker (Python / FastAPI)
 
-A Python port of the AI message scam checker from [NotInked](https://github.com/KodaZenji), a wallet safety tool for the Ink chain.
+A Python port of the AI message scam checker from [NotInked](https://github.com/kodazenji2/notinked-sprint7/tree/main), a wallet safety tool for the Ink chain.
 
 Paste a suspicious message and get back a risk level (red/yellow/green), a score, reasons and a summary.
 

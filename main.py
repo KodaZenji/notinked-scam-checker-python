@@ -2,16 +2,39 @@ import asyncio
 import json
 import os
 import re
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from upstash_redis.asyncio import Redis
 
 app = FastAPI(title="NotInked Scam Checker (Python)")
+
+# Lets the Next.js page (port 3000) call this server (port 8000)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+# Your React page reads `data.error`, so send errors in that shape
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def bad_request(request: Request, exc: RequestValidationError):
+    return JSONResponse({"error": "Missing message text"}, status_code=400)
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 TURNSTILE_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
@@ -45,8 +68,12 @@ risk mapping: red = 70-100 (very likely a scam), yellow = 30-69 (suspicious, be 
 # ---------- Data shapes (Pydantic checks these for us) ----------
 
 class CheckRequest(BaseModel):
+    # populate_by_name lets us use turnstile_token in Python
+    # while the page sends turnstileToken
+    model_config = ConfigDict(populate_by_name=True)
+
     text: str = Field(min_length=1, max_length=4000)
-    turnstile_token: str
+    turnstile_token: str = Field(alias="turnstileToken")
 
 
 class ScamResult(BaseModel):
@@ -59,6 +86,7 @@ class ScamResult(BaseModel):
 class CheckResponse(ScamResult):
     remaining: int
     limit: int
+    resetsAt: str
 
 
 # ---------- Step 1: is this a human? (Cloudflare Turnstile) ----------
@@ -80,13 +108,15 @@ async def verify_turnstile(token: str, ip: str) -> bool:
 
 # ---------- Step 2: daily limit per IP (Upstash Redis) ----------
 
-async def check_rate_limit(ip: str) -> tuple[bool, int]:
-    """Counts requests per IP per day. Returns (allowed, remaining)."""
-    key = f"notinked-py:rate:{ip}:{date.today().isoformat()}"
+async def check_rate_limit(ip: str) -> tuple[bool, int, str]:
+    """Counts requests per IP per day. Returns (allowed, remaining, resets_at)."""
+    now = datetime.now(timezone.utc)
+    key = f"notinked-py:rate:{ip}:{now.date().isoformat()}"
     count = await redis.incr(key)
     if count == 1:
         await redis.expire(key, 86400)  # key deletes itself after 24 hours
-    return count <= DAILY_LIMIT, max(0, DAILY_LIMIT - count)
+    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return count <= DAILY_LIMIT, max(0, DAILY_LIMIT - count), tomorrow.isoformat()
 
 
 # ---------- Step 3: look at links inside the message ----------
@@ -156,19 +186,24 @@ async def check_with_groq(text: str, domains: list[str]) -> ScamResult:
 
 # ---------- The endpoint: runs the steps in order ----------
 
-@app.post("/scam-check")
-async def scam_check(body: CheckRequest, request: Request) -> CheckResponse:
+@app.post("/scam-check", response_model=CheckResponse)
+async def scam_check(body: CheckRequest, request: Request):
     ip = request.client.host if request.client else "unknown"
 
     if not await verify_turnstile(body.turnstile_token, ip):
         raise HTTPException(403, "Verification failed. Refresh and try again.")
 
-    allowed, remaining = await check_rate_limit(ip)
+    allowed, remaining, resets_at = await check_rate_limit(ip)
     if not allowed:
-        raise HTTPException(429, "Daily check limit reached")
+        return JSONResponse(
+            {"error": "Daily check limit reached", "limit": DAILY_LIMIT,
+             "remaining": 0, "resetsAt": resets_at},
+            status_code=429,
+        )
 
     resolved = await resolve_all(extract_urls(body.text))
     result = await check_with_groq(body.text, resolved)
 
-    return CheckResponse(**result.model_dump(), remaining=remaining, limit=DAILY_LIMIT)
+    return CheckResponse(**result.model_dump(), remaining=remaining,
+                         limit=DAILY_LIMIT, resetsAt=resets_at)
 

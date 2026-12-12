@@ -15,6 +15,6 @@ Stack: Python 3.12, FastAPI, httpx (async), Pydantic, Upstash Redis, Groq API.
 
 ## Using it with the NotInked Next.js frontend (local demo)
 The API accepts the same request the NotInked page sends (`text`, `turnstileToken`) and returns the same result shape plus `remaining`, `limit` and `resetsAt`.
-To demo, I Ran this server on port 8000, ran the Next.js app on port 3000, and point the page's `fetch` call to
+To demo, I ran this server on port 8000, ran the Next.js app on port 3000, and pointed the page's `fetch` call to
 
 `http://localhost:8000/scam-check`.
